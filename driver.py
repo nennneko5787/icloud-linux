@@ -801,6 +801,7 @@ class ICloudSyncEngine:
         exclude_paths=None,
         auto_sync=True,
         download_timeout=None,
+        max_refresh_interval_seconds=None,
     ):
         self.api = api
         self.mirror = mirror
@@ -810,6 +811,10 @@ class ICloudSyncEngine:
         self.conflict_mode = conflict_mode if conflict_mode in {"copy"} else "copy"
         self.upload_interval_seconds = upload_interval_seconds
         self.remote_refresh_interval_seconds = remote_refresh_interval_seconds
+        self.max_refresh_interval_seconds = int(
+            max_refresh_interval_seconds or max(remote_refresh_interval_seconds, 3600)
+        )
+        self._consecutive_quiet_refreshes = 0
         self.warmup_workers = max(1, int(warmup_workers))
         self.auto_sync = bool(auto_sync)
         # An empty sync_paths value preserves unrestricted syncing.
@@ -1201,7 +1206,9 @@ class ICloudSyncEngine:
         return False
 
     def _apply_remote_snapshot(self, snapshot, crawl_started_at=None):
+        """Apply a metadata snapshot. Returns True when anything changed."""
         remote_ids = set(snapshot.keys())
+        changed = False
 
         for meta in snapshot.values():
             existing = self.state.get_entry_by_remote_id(meta["remote_drivewsid"])
@@ -1214,12 +1221,14 @@ class ICloudSyncEngine:
                 if path_entry and path_entry["dirty"]:
                     self._resolve_conflict(path_entry)
                 self._materialize_remote_entry(meta)
+                changed = True
                 continue
 
             if existing["dirty"]:
                 continue
 
-            self._refresh_clean_entry(existing, meta)
+            if self._refresh_clean_entry(existing, meta):
+                changed = True
 
         for entry in self.state.list_entries():
             remote_id = entry["remote_drivewsid"]
@@ -1243,6 +1252,9 @@ class ICloudSyncEngine:
             self.logger.info("Removing clean path deleted remotely: %s", entry["path"])
             self.mirror.remove_tree(entry["path"])
             self.state.remove_subtree(entry["path"])
+            changed = True
+
+        return changed
 
     def _materialize_remote_entry(self, meta):
         local_path = meta["path"]
@@ -1272,8 +1284,10 @@ class ICloudSyncEngine:
             self._schedule_download(local_path)
 
     def _refresh_clean_entry(self, entry, meta):
+        """Apply remote metadata to a clean entry. Returns True if it changed."""
         oldpath = entry["path"]
         newpath = meta["path"]
+        renamed = oldpath != newpath
         if oldpath != newpath and self.mirror.exists(oldpath):
             self._log_sync("remote-rename", path=oldpath, target_path=newpath, entry_type=meta["type"])
             self.mirror.rename_path(oldpath, newpath)
@@ -1297,7 +1311,7 @@ class ICloudSyncEngine:
                     "synced_path": newpath,
                 }
             )
-            return
+            return renamed
 
         should_replace = entry is None or entry["remote_etag"] != meta["remote_etag"]
         hydrated = bool(entry and entry["hydrated"] and not should_replace)
@@ -1317,6 +1331,7 @@ class ICloudSyncEngine:
             # once instead of treating the empty file as hydrated forever.
             self._log_sync("hydrate-repair", level=logging.WARNING, path=newpath, size=meta["size"])
             hydrated = False
+            should_replace = True
         self.state.upsert_entry(
             {
                 **meta,
@@ -1330,6 +1345,7 @@ class ICloudSyncEngine:
         )
         if not hydrated:
             self._schedule_download(newpath)
+        return should_replace or renamed
 
     def _is_empty_despite_remote_size(self, path, meta):
         """Return True when a file is marked hydrated but has no local bytes."""
@@ -1507,26 +1523,68 @@ class ICloudSyncEngine:
         self.refresh_now_event.set()
 
     def _run_remote_refresh(self, reason):
+        """Refresh remote metadata. Returns True if anything changed.
+
+        Returns None when the refresh failed, so callers can distinguish
+        "nothing changed" from "we do not know".
+        """
         try:
             self._log_sync("refresh-start", reason=reason)
             crawl_started_at = int(time.time())
             snapshot = self._crawl_remote_snapshot()
-            self._apply_remote_snapshot(snapshot, crawl_started_at=crawl_started_at)
-            self._log_sync("refresh-complete", reason=reason)
+            changed = self._apply_remote_snapshot(snapshot, crawl_started_at=crawl_started_at)
+            self._log_sync("refresh-complete", reason=reason, changed=changed)
+            return changed
         except Exception as exc:
             self.logger.error("Remote refresh failed (%s): %s", reason, exc)
+            return None
 
     def _refresh_loop(self):
-        immediate = self.has_persistent_cache()
-        if immediate:
+        """Refresh remote metadata on a timer, backing off while nothing changes.
+
+        iCloud throttles accounts that are polled constantly: repeated crawls
+        were measured at 0.43s/folder when the account was quiet but 1.4s/folder
+        once it had been hammered, which made every later crawl and download
+        slower. With no delta API available, the cheapest defense is to stop
+        asking when the answer is unchanged.
+        """
+        if self.has_persistent_cache():
             self.logger.info("Starting background remote refresh from persistent cache")
-            self._run_remote_refresh("startup")
+            changed = self._run_remote_refresh("startup")
+            if changed is not None:
+                self._consecutive_quiet_refreshes = 0 if changed else 1
+
         while not self.stop_event.is_set():
-            manual = self.refresh_now_event.wait(self.remote_refresh_interval_seconds)
+            interval = self._next_refresh_interval()
+            manual = self.refresh_now_event.wait(interval)
             self.refresh_now_event.clear()
             if self.stop_event.is_set():
                 break
-            self._run_remote_refresh("manual" if manual else "scheduled")
+
+            if manual:
+                changed = self._run_remote_refresh("manual")
+                self._consecutive_quiet_refreshes = 0
+                continue
+
+            changed = self._run_remote_refresh("scheduled")
+            if changed is None:
+                # The refresh failed; retry at the base interval rather than
+                # backing off, since nothing was learned about the remote state.
+                continue
+            self._consecutive_quiet_refreshes = (
+                0 if changed else self._consecutive_quiet_refreshes + 1
+            )
+
+    def _next_refresh_interval(self):
+        """Return the delay before the next scheduled refresh.
+
+        Stays at ``remote_refresh_interval_seconds`` while the drive changes and
+        doubles for each consecutive unchanged refresh, up to
+        ``max_refresh_interval_seconds``.
+        """
+        quiet = getattr(self, "_consecutive_quiet_refreshes", 0)
+        interval = self.remote_refresh_interval_seconds * (2 ** min(quiet, 6))
+        return min(interval, self.max_refresh_interval_seconds)
 
     def sync_dirty_entries(self):
         dirty_entries = [
@@ -1977,6 +2035,7 @@ class ICloudFS(Fuse):
         exclude_paths=None,
         auto_sync=True,
         download_timeout=None,
+        max_refresh_interval_seconds=None,
     ):
         self.mirror = LocalMirror(cache_dir)
         state_path = os.path.join(cache_dir, "state.sqlite3")
@@ -2001,6 +2060,7 @@ class ICloudFS(Fuse):
             exclude_paths=exclude_paths,
             auto_sync=auto_sync,
             download_timeout=download_timeout,
+            max_refresh_interval_seconds=max_refresh_interval_seconds,
         )
         self.sync_engine.start()
 
@@ -2471,6 +2531,7 @@ iCloud Linux: Mount iCloud Drive as a FUSE filesystem
     exclude_paths = config.get("exclude_paths", None) # deny-list applied before sync_paths
     auto_sync = bool(config.get("auto_sync", True))   # False = manual sync only via icloudctl sync
     download_timeout = config.get("download_timeout_seconds", None)
+    max_refresh_interval_seconds = config.get("max_refresh_interval_seconds", None)
 
     # When running under systemd (no TTY) we never want a failed auth to crash
     # the process — that would trigger Restart=on-failure and hammer Apple's
@@ -2535,6 +2596,7 @@ iCloud Linux: Mount iCloud Drive as a FUSE filesystem
         exclude_paths=exclude_paths,
         auto_sync=auto_sync,
         download_timeout=download_timeout,
+        max_refresh_interval_seconds=max_refresh_interval_seconds,
     )
 
     # Let the kernel answer repeated stat/readdir lookups from its own cache.

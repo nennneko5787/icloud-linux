@@ -476,6 +476,86 @@ class SyncEngineStartupTests(unittest.TestCase):
             }
         )
 
+    def test_refresh_interval_backs_off_while_nothing_changes(self):
+        self.engine.remote_refresh_interval_seconds = 300
+        self.engine.max_refresh_interval_seconds = 3600
+
+        self.assertEqual(self.engine._next_refresh_interval(), 300)
+        self.engine._consecutive_quiet_refreshes = 1
+        self.assertEqual(self.engine._next_refresh_interval(), 600)
+        self.engine._consecutive_quiet_refreshes = 2
+        self.assertEqual(self.engine._next_refresh_interval(), 1200)
+        self.engine._consecutive_quiet_refreshes = 99
+        self.assertEqual(self.engine._next_refresh_interval(), 3600)
+
+    def test_changed_refresh_resets_the_backoff(self):
+        self.engine.remote_refresh_interval_seconds = 300
+        self.engine.max_refresh_interval_seconds = 3600
+        self.engine._consecutive_quiet_refreshes = 3
+        self.engine._crawl_remote_snapshot = Mock(return_value={})
+        self.engine._apply_remote_snapshot = Mock(return_value=True)
+
+        changed = self.engine._run_remote_refresh("scheduled")
+
+        self.assertTrue(changed)
+        self.engine._consecutive_quiet_refreshes = 0
+        self.assertEqual(self.engine._next_refresh_interval(), 300)
+
+    def test_failed_refresh_reports_unknown(self):
+        self.engine._crawl_remote_snapshot = Mock(side_effect=RuntimeError("boom"))
+
+        self.assertIsNone(self.engine._run_remote_refresh("scheduled"))
+
+    def test_unchanged_snapshot_is_reported_as_no_change(self):
+        self.engine._crawl_remote_snapshot = Mock(return_value={})
+        self.engine._apply_remote_snapshot = Mock(return_value=False)
+
+        self.assertFalse(self.engine._run_remote_refresh("scheduled"))
+
+    def test_refresh_clean_entry_reports_etag_change(self):
+        self._add_unhydrated_file("/docs/a.txt", size=1)
+        self.mirror.write("/docs/a.txt", b"x", 0)
+        self.state.mark_hydrated("/docs/a.txt", "c", 1, 100)
+        self.engine._schedule_download = Mock()
+        meta = {
+            "path": "/docs/a.txt",
+            "type": "file",
+            "parent_path": "/docs",
+            "remote_drivewsid": "drive-/docs/a.txt",
+            "remote_docwsid": "doc-/docs/a.txt",
+            "remote_etag": "etag-2",
+            "remote_zone": "zone-1",
+            "remote_shareid": None,
+            "size": 1,
+            "mtime": 200,
+        }
+
+        self.assertTrue(
+            self.engine._refresh_clean_entry(self.state.get_entry("/docs/a.txt"), meta)
+        )
+
+    def test_refresh_clean_entry_reports_no_change_for_same_etag(self):
+        self._add_unhydrated_file("/docs/a.txt", size=1)
+        self.mirror.write("/docs/a.txt", b"x", 0)
+        self.state.mark_hydrated("/docs/a.txt", "c", 1, 100)
+        self.engine._schedule_download = Mock()
+        meta = {
+            "path": "/docs/a.txt",
+            "type": "file",
+            "parent_path": "/docs",
+            "remote_drivewsid": "drive-/docs/a.txt",
+            "remote_docwsid": "doc-/docs/a.txt",
+            "remote_etag": "etag-1",
+            "remote_zone": "zone-1",
+            "remote_shareid": None,
+            "size": 1,
+            "mtime": 100,
+        }
+
+        self.assertFalse(
+            self.engine._refresh_clean_entry(self.state.get_entry("/docs/a.txt"), meta)
+        )
+
     def test_start_uses_persistent_cache_without_initial_scan(self):
         self.state.upsert_entry(
             {

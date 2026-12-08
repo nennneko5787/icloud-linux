@@ -242,6 +242,13 @@ folder. Folders are fetched one at a time; batching many folders into a single
 times slower. A folder that fails to list keeps its cached children, and
 deletions are only inferred for folders that were actually read.
 
+**Refresh backoff** — iCloud throttles accounts that are polled constantly. On
+a quiet account a folder listing took ~0.43s; after sustained polling the same
+call took up to ~1.4s, making every later crawl and download slower. When a
+scheduled refresh finds no changes, the next wait doubles
+(`remote_refresh_interval_seconds` up to `max_refresh_interval_seconds`,
+default 3600). A change, or `icloudctl sync`, resets it to the base interval.
+
 **Kernel attribute cache** — `entry_timeout`/`attr_timeout` (default 60s) let
 the kernel answer repeated `stat`/`readdir` lookups without a FUSE round trip.
 Every mutation invalidates the affected paths, so the cache cannot go stale.

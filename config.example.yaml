@@ -22,6 +22,13 @@ upload_interval_seconds: 30
 # Refresh remote metadata from iCloud every N seconds.
 remote_refresh_interval_seconds: 300
 
+# Upper bound for the refresh interval. iCloud throttles accounts that are
+# polled constantly (measured: 0.43s per folder while quiet, ~1.4s per folder
+# once throttled, which slows later crawls and downloads too). Each consecutive
+# refresh that finds no change doubles the wait, up to this cap. A manual
+# `icloudctl sync` always refreshes immediately and resets the backoff.
+max_refresh_interval_seconds: 3600
+
 # Number of warmup workers. Each worker downloads one file at a time, so this
 # is also the download concurrency. The default stays at 1 because concurrent
 # reads appear to trigger server-side auth/throttling failures; values above 1
