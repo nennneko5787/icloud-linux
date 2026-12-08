@@ -628,15 +628,11 @@ class SyncEngineStartupTests(unittest.TestCase):
             "zone": "zone-1",
             "dateModified": "2026-04-06T00:00:00Z",
         }
+        obsidian.get_children.return_value = [note]
         root = Mock()
         root.data = {"drivewsid": "root-id"}
+        root.get_children.return_value = [obsidian]
         self.engine.api.drive.root = root
-        self.engine._fetch_children_batch = Mock(
-            side_effect=lambda batch, timeout: {
-                "root-id": [obsidian],
-                "folder-1": [note],
-            }
-        )
 
         snapshot = self.engine._crawl_remote_snapshot()
 
@@ -676,8 +672,8 @@ class SyncEngineStartupTests(unittest.TestCase):
         )
         root = Mock()
         root.data = {"drivewsid": "root-id"}
+        root.get_children.side_effect = RuntimeError("boom")
         self.engine.api.drive.root = root
-        self.engine._fetch_children_batch = Mock(return_value={})
 
         snapshot = self.engine._crawl_remote_snapshot()
 
@@ -748,86 +744,14 @@ class SyncEngineStartupTests(unittest.TestCase):
             "etag": "e1",
             "zone": "zone-1",
         }
+        root.get_children.return_value = [docs]
+        docs.get_children.return_value = [kept]
         self.engine.api.drive.root = root
-        self.engine._fetch_children_batch = Mock(
-            side_effect=[
-                {"root-id": [docs]},
-                {"folder-1": [kept]},
-            ]
-        )
 
         snapshot = self.engine._crawl_remote_snapshot()
 
         self.assertIn("file-kept", snapshot)
         self.assertNotIn("file-deleted", snapshot)
-
-    def test_crawl_batches_folders_into_single_requests(self):
-        root = Mock()
-        root.data = {"drivewsid": "root-id"}
-        folders = []
-        for index in range(5):
-            folder = Mock()
-            folder.name = f"dir{index}"
-            folder.data = {
-                "type": "FOLDER",
-                "drivewsid": f"folder-{index}",
-                "docwsid": f"doc-{index}",
-                "etag": f"e{index}",
-                "zone": "zone-1",
-            }
-            folders.append(folder)
-        self.engine.api.drive.root = root
-        self.engine.CRAWL_BATCH_SIZE = 20
-
-        calls = []
-
-        def fake_batch(batch, timeout):
-            calls.append([node.data["drivewsid"] for node, _path in batch])
-            if batch[0][0] is root:
-                return {"root-id": folders}
-            return {node.data["drivewsid"]: [] for node, _path in batch}
-
-        self.engine._fetch_children_batch = fake_batch
-
-        self.engine._crawl_remote_snapshot()
-
-        # Root must be listed first to discover its children, then all five
-        # children share one batch request instead of one request per folder.
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[0], ["root-id"])
-        self.assertEqual(len(calls[1]), 5)
-
-    def test_crawl_limit_splits_large_levels_into_batches(self):
-        root = Mock()
-        root.data = {"drivewsid": "root-id"}
-        folders = []
-        for index in range(5):
-            folder = Mock()
-            folder.name = f"dir{index}"
-            folder.data = {
-                "type": "FOLDER",
-                "drivewsid": f"folder-{index}",
-                "docwsid": f"doc-{index}",
-                "etag": f"e{index}",
-                "zone": "zone-1",
-            }
-            folders.append(folder)
-        self.engine.api.drive.root = root
-        self.engine.CRAWL_BATCH_SIZE = 2
-        calls = []
-
-        def fake_batch(batch, timeout):
-            calls.append(len(batch))
-            if batch[0][0] is root:
-                return {"root-id": folders}
-            return {node.data["drivewsid"]: [] for node, _path in batch}
-
-        self.engine._fetch_children_batch = fake_batch
-
-        self.engine._crawl_remote_snapshot()
-
-        self.assertTrue(all(size <= 2 for size in calls))
-        self.assertGreater(len(calls), 1)
 
     def test_materialize_remote_entry_treats_app_library_as_directory(self):
         self.engine._materialize_remote_entry(

@@ -17,6 +17,7 @@ import threading
 import time
 from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
+from collections import deque
 
 import fuse
 import yaml
@@ -1064,11 +1065,10 @@ class ICloudSyncEngine:
         """Enumerate remote metadata.
 
         iCloud has no delta API for Drive, and a folder's etag does not change
-        when a child is modified, so every folder still has to be listed. The
-        cost is reduced by requesting folders in batches: one
-        ``retrieveItemDetailsInFolders`` call can return many folders' children
-        at once, turning a BFS of one-request-per-folder into one request per
-        batch.
+        when a child is modified, so every folder still has to be listed. Each
+        folder is fetched individually: batching many folders into one
+        ``retrieveItemDetailsInFolders`` call reduced the request count but made
+        each request far slower, roughly tripling total crawl time.
 
         The snapshot starts from the persisted metadata so a folder that fails
         to enumerate keeps its cached children instead of looking empty, and
@@ -1084,72 +1084,74 @@ class ICloudSyncEngine:
 
         enumerated_ids = set()
         observed_ids = set()
-        level = [(self.api.drive.root, "/")]
+        queue = deque([(self.api.drive.root, "/")])
         last_progress_log = started_at
         scanned_folders = 0
         failed_folders = 0
-        batches = 0
         FOLDER_TIMEOUT = 60
 
-        while level:
-            next_level = []
-            for start in range(0, len(level), self.CRAWL_BATCH_SIZE):
-                batch = level[start : start + self.CRAWL_BATCH_SIZE]
-                batches += 1
-                children_by_id = self._fetch_children_batch(batch, FOLDER_TIMEOUT)
+        crawl_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="icloud-crawl")
+        try:
+            while queue:
+                node, path = queue.popleft()
+                remote_id = node.data.get("drivewsid")
+                scanned_folders += 1
+                try:
+                    future = crawl_executor.submit(node.get_children, True)
+                    children = future.result(timeout=FOLDER_TIMEOUT)
+                except TimeoutError:
+                    failed_folders += 1
+                    self.logger.warning(
+                        "Timed out enumerating %s after %ss; keeping cached metadata",
+                        path,
+                        FOLDER_TIMEOUT,
+                    )
+                    continue
+                except Exception as exc:
+                    failed_folders += 1
+                    self.logger.error(
+                        "Failed to enumerate %s: %s; keeping cached metadata", path, exc
+                    )
+                    continue
 
-                for node, path in batch:
-                    remote_id = node.data.get("drivewsid")
-                    children = children_by_id.get(remote_id)
-                    scanned_folders += 1
-                    if children is None:
-                        failed_folders += 1
-                        self.logger.warning(
-                            "Could not enumerate %s; keeping cached metadata", path
-                        )
-                        continue
-                    enumerated_ids.add(remote_id)
-                    for child in children:
-                        child_path = (
-                            "/" + child.name if path == "/" else path.rstrip("/") + "/" + child.name
-                        )
-                        meta = self._node_to_meta(child, child_path)
-                        snapshot[meta["remote_drivewsid"]] = meta
-                        observed_ids.add(meta["remote_drivewsid"])
-                        if self._is_directory_type(meta["type"]):
-                            if not self._should_recurse(child_path):
-                                continue
-                            next_level.append((child, child_path))
+                enumerated_ids.add(remote_id)
+                for child in children:
+                    child_path = (
+                        "/" + child.name if path == "/" else path.rstrip("/") + "/" + child.name
+                    )
+                    meta = self._node_to_meta(child, child_path)
+                    snapshot[meta["remote_drivewsid"]] = meta
+                    observed_ids.add(meta["remote_drivewsid"])
+                    if self._is_directory_type(meta["type"]):
+                        if not self._should_recurse(child_path):
+                            continue
+                        queue.append((child, child_path))
 
                 now = time.time()
-                if now - last_progress_log >= 5:
+                if scanned_folders == 1 or scanned_folders % 25 == 0 or now - last_progress_log >= 5:
                     self.logger.info(
-                        "Remote metadata crawl progress: %s folders scanned, %s entries discovered",
+                        "Remote metadata crawl progress: %s folders scanned, %s entries discovered, %s folders queued",
                         scanned_folders,
                         len(snapshot),
+                        len(queue),
                     )
                     last_progress_log = now
-
-            level = next_level
+        finally:
+            crawl_executor.shutdown(wait=False)
 
         removed = self._drop_children_missing_from_enumerated(
             snapshot, enumerated_ids, observed_ids
         )
         self.logger.info(
-            "Remote metadata crawl complete: %s entries across %s folders in %s requests, "
+            "Remote metadata crawl complete: %s entries across %s folders, "
             "%s removed, %s folders unreadable (%.1fs)",
             len(snapshot),
             scanned_folders,
-            batches,
             removed,
             failed_folders,
             time.time() - started_at,
         )
         return snapshot
-
-    # One retrieveItemDetailsInFolders request accepts a list of folders. Keep
-    # batches modest so one slow item cannot stall an unbounded amount of work.
-    CRAWL_BATCH_SIZE = 20
 
     def _entry_to_meta(self, entry):
         return {
@@ -1187,51 +1189,6 @@ class ICloudSyncEngine:
         for remote_id in stale:
             snapshot.pop(remote_id, None)
         return len(stale)
-
-    def _fetch_children_batch(self, batch, timeout):
-        """Return {drivewsid: [DriveNode, ...]} for a batch of folders."""
-        if not batch:
-            return {}
-
-        payload = []
-        for node, _path in batch:
-            item = {"drivewsid": node.data["drivewsid"], "partialData": False}
-            if node.data.get("shareID"):
-                item["shareID"] = node.data["shareID"]
-            payload.append(item)
-
-        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="icloud-crawl")
-        try:
-            def request():
-                response = self.api.drive.session.post(
-                    self.api.drive.service_root + "/retrieveItemDetailsInFolders",
-                    params=self.api.drive.params,
-                    json=payload,
-                    allow_redirects=False,
-                )
-                self.api.drive._raise_if_error(response)
-                return response.json()
-
-            future = executor.submit(request)
-            results = future.result(timeout=timeout)
-        except TimeoutError:
-            self.logger.warning("Timed out enumerating a batch of %s folders", len(batch))
-            return {}
-        except Exception as exc:
-            self.logger.error("Failed to enumerate a batch of %s folders: %s", len(batch), exc)
-            return {}
-        finally:
-            executor.shutdown(wait=False)
-
-        children_by_id = {}
-        for result in results or []:
-            remote_id = result.get("drivewsid")
-            if not remote_id:
-                continue
-            children_by_id[remote_id] = [
-                DriveNode(self.api.drive, item) for item in (result.get("items") or [])
-            ]
-        return children_by_id
 
     def _should_recurse(self, child_path):
         if self.sync_paths is None:

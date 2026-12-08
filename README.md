@@ -235,12 +235,12 @@ each download. A stalled connection would otherwise hold the queue open
 indefinitely and every FUSE read that needs hydration would hang with it. The
 default is `[30, 300]`.
 
-**Metadata crawl batching** — iCloud has no delta API for Drive, and a folder's
-etag does not change when a child file is modified, so a refresh still lists
-every folder. Folders are now requested in batches (`CRAWL_BATCH_SIZE`, 20 at a
-time) instead of one request per folder. A folder that fails to list keeps its
-cached children, and deletions are only inferred for folders that were actually
-read.
+**Metadata crawl** — iCloud has no delta API for Drive, and a folder's etag
+does not change when a child file is modified, so a refresh still lists every
+folder. Folders are fetched one at a time; batching many folders into a single
+`retrieveItemDetailsInFolders` call was measured to make a crawl roughly three
+times slower. A folder that fails to list keeps its cached children, and
+deletions are only inferred for folders that were actually read.
 
 **Kernel attribute cache** — `entry_timeout`/`attr_timeout` (default 60s) let
 the kernel answer repeated `stat`/`readdir` lookups without a FUSE round trip.
