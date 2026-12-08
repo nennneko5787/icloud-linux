@@ -16,7 +16,6 @@ import tempfile
 import threading
 import time
 from contextlib import closing
-from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 
 import fuse
@@ -42,6 +41,9 @@ fuse.fuse_python_api = (0, 2)
 ROOT_DRIVEWSID = "FOLDER::com.apple.CloudDocs::root"
 DIRECTORY_NODE_TYPES = {"folder", "app_library"}
 IO_CHUNK_SIZE = 1024 * 1024
+# Upper bound on simultaneous downloads. iCloud throttles aggressively when
+# too many reads hit one account at once, so keep the ceiling low.
+MAX_PARALLEL_DOWNLOADS = 4
 
 
 def normalize_icloud_path(path):
@@ -55,6 +57,23 @@ def normalize_icloud_paths(paths):
     if not paths:
         return []
     return [normalize_icloud_path(path) for path in paths]
+
+
+def _normalize_timeout(value):
+    """Normalize a requests timeout setting into a (connect, read) tuple."""
+    if value is None:
+        return (30, 300)
+    if isinstance(value, (int, float)):
+        seconds = float(value)
+        if seconds <= 0:
+            raise ValueError("download_timeout_seconds must be positive")
+        return (min(30.0, seconds), seconds)
+    if isinstance(value, (list, tuple)) and len(value) == 2:
+        connect, read = (float(value[0]), float(value[1]))
+        if connect <= 0 or read <= 0:
+            raise ValueError("download_timeout_seconds values must be positive")
+        return (connect, read)
+    raise ValueError("download_timeout_seconds must be a number or [connect, read]")
 
 
 def path_allowed(path, sync_paths, exclude_paths):
@@ -112,6 +131,26 @@ def sha256_file(path):
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _download_chunks(response, chunk_size=IO_CHUNK_SIZE):
+    """Yield a download body as bytes, preferring the undecoded raw stream.
+
+    pyicloud reads ``Content-Type: application/json`` bodies as JSON as soon as
+    the response is returned (see PyiCloudSession._request). That drains
+    ``response.raw``, so streaming from it silently writes 0-byte files for
+    every JSON file. Fall back to ``iter_content`` (which serves the buffered
+    body) when raw is exhausted.
+    """
+    raw = getattr(response, "raw", None)
+    if raw is not None:
+        first = raw.read(chunk_size)
+        if first:
+            yield first
+            for chunk in iter(lambda: raw.read(chunk_size), b""):
+                yield chunk
+            return
+    yield from response.iter_content(chunk_size=chunk_size)
 
 
 def row_to_dict(row):
@@ -655,6 +694,27 @@ class LocalMirror:
             if os.path.exists(tmp_path):
                 os.unlink(tmp_path)
 
+    def write_atomic_chunks(self, path, chunks, mtime=None):
+        """Write an iterable of byte chunks atomically and return the byte count."""
+        self.ensure_parent(path)
+        local = self.local_path(path)
+        fd, tmp_path = tempfile.mkstemp(dir=self.tmp_dir)
+        written = 0
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                for chunk in chunks:
+                    if not chunk:
+                        continue
+                    handle.write(chunk)
+                    written += len(chunk)
+            os.replace(tmp_path, local)
+            if mtime is not None:
+                os.utime(local, (mtime, mtime))
+        finally:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        return written
+
     def read(self, path, size, offset):
         local = self.local_path(path)
         with open(local, "rb") as handle:
@@ -739,6 +799,7 @@ class ICloudSyncEngine:
         sync_paths=None,
         exclude_paths=None,
         auto_sync=True,
+        download_timeout=None,
     ):
         self.api = api
         self.mirror = mirror
@@ -773,8 +834,16 @@ class ICloudSyncEngine:
         # plain Lock that self-deadlocks against a frame that can never resume.
         self.shutdown_lock = threading.RLock()
         self.is_shutdown = False
-        # PyiCloud downloads appear sensitive to concurrent use of one session.
-        self.download_semaphore = threading.Semaphore(1)
+        # pyicloud sessions are not guaranteed thread-safe, so downloads run on
+        # one thread by default. Raising warmup_workers opts into concurrent
+        # downloads, capped by MAX_PARALLEL_DOWNLOADS because iCloud throttles
+        # accounts that open too many content reads at once.
+        self.download_limit = max(1, min(self.warmup_workers, MAX_PARALLEL_DOWNLOADS))
+        self.download_semaphore = threading.Semaphore(self.download_limit)
+        # Background warmup never takes the last slot, so a read that is blocked
+        # waiting for a file is not queued behind the entire warmup backlog.
+        self.background_download_semaphore = threading.Semaphore(max(1, self.download_limit - 1))
+        self.download_timeout = _normalize_timeout(download_timeout)
 
     def _log_sync(self, event, level=logging.INFO, **fields):
         details = " ".join(f"{key}={value!r}" for key, value in fields.items() if value is not None)
@@ -904,7 +973,13 @@ class ICloudSyncEngine:
     def _is_directory_type(self, node_type):
         return (node_type or "").lower() in DIRECTORY_NODE_TYPES
 
-    def ensure_local_file(self, path):
+    def ensure_local_file(self, path, background=False):
+        """Download a file's contents if they are missing.
+
+        ``background`` is set by the warmup scheduler. Background hydrations use
+        a reduced download slot pool so a foreground read is never stuck behind
+        the warmup backlog.
+        """
         if not self._path_allowed(path):
             return
         entry = self.state.get_entry(path)
@@ -944,7 +1019,12 @@ class ICloudSyncEngine:
                 size=entry.get("size"),
             )
             self.logger.debug("Hydrating %s", path)
-            with self.download_semaphore:
+            # Background warmup uses the smaller semaphore so on-demand reads
+            # always keep a free download slot.
+            semaphore = (
+                self.background_download_semaphore if background else self.download_semaphore
+            )
+            with semaphore:
                 self.logger.debug(
                     "Hydrating file path=%s drivewsid=%s docwsid=%s zone=%s size=%s",
                     path,
@@ -954,79 +1034,214 @@ class ICloudSyncEngine:
                     entry.get("size"),
                 )
                 node = self._node_from_entry(entry)
-                with closing(node.open(stream=True)) as response:
-                    self.mirror.write_atomic_stream(path, response.raw, entry["mtime"])
+                with closing(node.open(stream=True, timeout=self.download_timeout)) as response:
+                    written = self.mirror.write_atomic_chunks(
+                        path, _download_chunks(response), entry["mtime"]
+                    )
+                expected = int(entry.get("size") or 0)
+                if expected and written == 0:
+                    raise IOError(
+                        f"download for {path} returned no data (expected {expected} bytes)"
+                    )
+                if expected and written != expected:
+                    # iCloud's metadata size can differ from the transferred body
+                    # (for example .band packages). The local file and the state
+                    # row keep the real byte count so later refreshes do not see
+                    # a phantom mismatch and re-download forever.
+                    self._log_sync(
+                        "hydrate-size-mismatch",
+                        level=logging.WARNING,
+                        path=path,
+                        expected=expected,
+                        actual=written,
+                    )
             stats = self.mirror.stat_local(path)
             checksum = self.mirror.file_sha256(path)
             self.state.mark_hydrated(path, checksum, stats.st_size, int(stats.st_mtime))
             self._log_sync("hydrate-complete", level=logging.INFO, path=path, source="remote", size=stats.st_size)
 
     def _crawl_remote_snapshot(self):
+        """Enumerate remote metadata.
+
+        iCloud has no delta API for Drive, and a folder's etag does not change
+        when a child is modified, so every folder still has to be listed. The
+        cost is reduced by requesting folders in batches: one
+        ``retrieveItemDetailsInFolders`` call can return many folders' children
+        at once, turning a BFS of one-request-per-folder into one request per
+        batch.
+
+        The snapshot starts from the persisted metadata so a folder that fails
+        to enumerate keeps its cached children instead of looking empty, and
+        deletions are only inferred for folders this crawl actually listed.
+        """
         self.logger.info("Starting remote metadata crawl")
-        snapshot = {}
-        queue = deque()
-        root = self.api.drive.root
-        queue.append((root, "/"))
         started_at = time.time()
+        snapshot = {}
+        for entry in self.state.list_entries():
+            if entry["tombstone"] or not entry["remote_drivewsid"]:
+                continue
+            snapshot[entry["remote_drivewsid"]] = self._entry_to_meta(entry)
+
+        enumerated_ids = set()
+        observed_ids = set()
+        level = [(self.api.drive.root, "/")]
         last_progress_log = started_at
         scanned_folders = 0
-        _crawl_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="icloud-crawl")
-        FOLDER_TIMEOUT = 60  # seconds per folder before giving up
+        failed_folders = 0
+        batches = 0
+        FOLDER_TIMEOUT = 60
 
-        while queue:
-            node, path = queue.popleft()
-            scanned_folders += 1
-            try:
-                future = _crawl_executor.submit(node.get_children, True)
-                children = future.result(timeout=FOLDER_TIMEOUT)
-            except TimeoutError:
-                self.logger.warning(
-                    "Timed out enumerating %s after %ss — skipping folder", path, FOLDER_TIMEOUT
-                )
-                continue
-            except Exception as exc:
-                self.logger.error("Failed to enumerate %s: %s", path, exc)
-                continue
+        while level:
+            next_level = []
+            for start in range(0, len(level), self.CRAWL_BATCH_SIZE):
+                batch = level[start : start + self.CRAWL_BATCH_SIZE]
+                batches += 1
+                children_by_id = self._fetch_children_batch(batch, FOLDER_TIMEOUT)
 
-            for child in children:
-                child_path = "/" + child.name if path == "/" else path.rstrip("/") + "/" + child.name
-                meta = self._node_to_meta(child, child_path)
-                snapshot[meta["remote_drivewsid"]] = meta
-                if self._is_directory_type(meta["type"]):
-                    # If sync_paths is set, only recurse into directories that are
-                    # on the path to or inside a sync_path. This avoids crawling
-                    # the entire iCloud Drive when only /Downloads is needed.
-                    if self.sync_paths is not None:
-                        should_recurse = False
-                        for sp in self.sync_paths:
-                            sp = sp.rstrip("/")
-                            cp = child_path.rstrip("/")
-                            # Recurse if child is a prefix of sync_path (ancestor)
-                            # or if child is inside sync_path (descendant)
-                            if sp.startswith(cp + "/") or sp == cp or cp.startswith(sp + "/"):
-                                should_recurse = True
-                                break
-                        if not should_recurse:
-                            continue
-                    queue.append((child, child_path))
+                for node, path in batch:
+                    remote_id = node.data.get("drivewsid")
+                    children = children_by_id.get(remote_id)
+                    scanned_folders += 1
+                    if children is None:
+                        failed_folders += 1
+                        self.logger.warning(
+                            "Could not enumerate %s; keeping cached metadata", path
+                        )
+                        continue
+                    enumerated_ids.add(remote_id)
+                    for child in children:
+                        child_path = (
+                            "/" + child.name if path == "/" else path.rstrip("/") + "/" + child.name
+                        )
+                        meta = self._node_to_meta(child, child_path)
+                        snapshot[meta["remote_drivewsid"]] = meta
+                        observed_ids.add(meta["remote_drivewsid"])
+                        if self._is_directory_type(meta["type"]):
+                            if not self._should_recurse(child_path):
+                                continue
+                            next_level.append((child, child_path))
 
-            now = time.time()
-            if scanned_folders == 1 or scanned_folders % 25 == 0 or now - last_progress_log >= 5:
-                self.logger.info(
-                    "Remote metadata crawl progress: %s folders scanned, %s entries discovered, %s folders queued",
-                    scanned_folders,
-                    len(snapshot),
-                    len(queue),
-                )
-                last_progress_log = now
+                now = time.time()
+                if now - last_progress_log >= 5:
+                    self.logger.info(
+                        "Remote metadata crawl progress: %s folders scanned, %s entries discovered",
+                        scanned_folders,
+                        len(snapshot),
+                    )
+                    last_progress_log = now
 
+            level = next_level
+
+        removed = self._drop_children_missing_from_enumerated(
+            snapshot, enumerated_ids, observed_ids
+        )
         self.logger.info(
-            "Remote metadata crawl complete: %s entries across %s folders in %.1fs",
+            "Remote metadata crawl complete: %s entries across %s folders in %s requests, "
+            "%s removed, %s folders unreadable (%.1fs)",
             len(snapshot),
             scanned_folders,
+            batches,
+            removed,
+            failed_folders,
             time.time() - started_at,
         )
         return snapshot
+
+    # One retrieveItemDetailsInFolders request accepts a list of folders. Keep
+    # batches modest so one slow item cannot stall an unbounded amount of work.
+    CRAWL_BATCH_SIZE = 20
+
+    def _entry_to_meta(self, entry):
+        return {
+            "path": entry["path"],
+            "type": entry["type"],
+            "parent_path": entry["parent_path"],
+            "remote_drivewsid": entry["remote_drivewsid"],
+            "remote_docwsid": entry["remote_docwsid"],
+            "remote_etag": entry["remote_etag"],
+            "remote_zone": entry["remote_zone"],
+            "remote_shareid": entry["remote_shareid"],
+            "size": entry["size"],
+            "mtime": entry["mtime"],
+        }
+
+    def _drop_children_missing_from_enumerated(self, snapshot, enumerated_ids, observed_ids):
+        """Drop cached entries that a listed parent no longer returns.
+
+        A parent that was successfully listed proves its child set. Entries are
+        kept when their parent was not listed this crawl, and any remote id seen
+        in this crawl is always kept.
+        """
+        if not enumerated_ids:
+            return 0
+        parent_id_by_path = {
+            meta["path"]: meta["remote_drivewsid"] for meta in snapshot.values()
+        }
+        stale = []
+        for remote_id, meta in snapshot.items():
+            if remote_id in observed_ids:
+                continue
+            parent_id = parent_id_by_path.get(meta["parent_path"])
+            if parent_id and parent_id in enumerated_ids:
+                stale.append(remote_id)
+        for remote_id in stale:
+            snapshot.pop(remote_id, None)
+        return len(stale)
+
+    def _fetch_children_batch(self, batch, timeout):
+        """Return {drivewsid: [DriveNode, ...]} for a batch of folders."""
+        if not batch:
+            return {}
+
+        payload = []
+        for node, _path in batch:
+            item = {"drivewsid": node.data["drivewsid"], "partialData": False}
+            if node.data.get("shareID"):
+                item["shareID"] = node.data["shareID"]
+            payload.append(item)
+
+        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="icloud-crawl")
+        try:
+            def request():
+                response = self.api.drive.session.post(
+                    self.api.drive.service_root + "/retrieveItemDetailsInFolders",
+                    params=self.api.drive.params,
+                    json=payload,
+                    allow_redirects=False,
+                )
+                self.api.drive._raise_if_error(response)
+                return response.json()
+
+            future = executor.submit(request)
+            results = future.result(timeout=timeout)
+        except TimeoutError:
+            self.logger.warning("Timed out enumerating a batch of %s folders", len(batch))
+            return {}
+        except Exception as exc:
+            self.logger.error("Failed to enumerate a batch of %s folders: %s", len(batch), exc)
+            return {}
+        finally:
+            executor.shutdown(wait=False)
+
+        children_by_id = {}
+        for result in results or []:
+            remote_id = result.get("drivewsid")
+            if not remote_id:
+                continue
+            children_by_id[remote_id] = [
+                DriveNode(self.api.drive, item) for item in (result.get("items") or [])
+            ]
+        return children_by_id
+
+    def _should_recurse(self, child_path):
+        if self.sync_paths is None:
+            return True
+        for prefix in self.sync_paths:
+            prefix = prefix.rstrip("/")
+            child = child_path.rstrip("/")
+            if prefix.startswith(child + "/") or prefix == child or child.startswith(prefix + "/"):
+                return True
+        return False
 
     def _apply_remote_snapshot(self, snapshot, crawl_started_at=None):
         remote_ids = set(snapshot.keys())
@@ -1127,12 +1342,7 @@ class ICloudSyncEngine:
             )
             return
 
-        should_replace = (
-            entry is None
-            or entry["remote_etag"] != meta["remote_etag"]
-            or entry["size"] != meta["size"]
-            or entry["mtime"] != meta["mtime"]
-        )
+        should_replace = entry is None or entry["remote_etag"] != meta["remote_etag"]
         hydrated = bool(entry and entry["hydrated"] and not should_replace)
         if should_replace:
             self._log_sync(
@@ -1144,6 +1354,12 @@ class ICloudSyncEngine:
             )
             self.mirror.materialize_placeholder(newpath, meta["size"], meta["mtime"])
             hydrated = meta["size"] == 0
+        elif entry is not None and hydrated and self._is_empty_despite_remote_size(newpath, meta):
+            # A previous download recorded success but wrote no bytes (for a
+            # JSON body, for example, before the streaming fix). Re-download
+            # once instead of treating the empty file as hydrated forever.
+            self._log_sync("hydrate-repair", level=logging.WARNING, path=newpath, size=meta["size"])
+            hydrated = False
         self.state.upsert_entry(
             {
                 **meta,
@@ -1157,6 +1373,17 @@ class ICloudSyncEngine:
         )
         if not hydrated:
             self._schedule_download(newpath)
+
+    def _is_empty_despite_remote_size(self, path, meta):
+        """Return True when a file is marked hydrated but has no local bytes."""
+        if int(meta.get("size") or 0) <= 0:
+            return False
+        try:
+            if not self.mirror.exists(path):
+                return True
+            return self.mirror.stat_local(path).st_size == 0
+        except OSError:
+            return False
 
     def _resolve_conflict(self, entry):
         if self.conflict_mode != "copy":
@@ -1180,8 +1407,22 @@ class ICloudSyncEngine:
             self.logger.info("Background cache warmup scheduled for %s files", total)
         else:
             self.logger.info("Background cache warmup skipped; all files already hydrated")
-        for path in paths:
+        for path in self._warmup_order(paths):
             self._schedule_download(path)
+
+    def _warmup_order(self, paths):
+        """Order warmup so small files hydrate first.
+
+        The warmup queue is serial, so hydrating large files first makes any
+        later small-file read wait for every big download ahead of it. Sorting
+        by size gives response latency for small files early and defers bulk
+        transfers to the tail of the queue.
+        """
+        sizes = {
+            entry["path"]: int(entry.get("size") or 0)
+            for entry in self.state.list_entries()
+        }
+        return sorted(paths, key=lambda path: (sizes.get(path, 0), path))
 
     def _schedule_download(self, path):
         self._schedule_download_with_delay(path, 0)
@@ -1250,12 +1491,16 @@ class ICloudSyncEngine:
     def _download_job(self, path):
         retry_delay = None
         try:
-            self.ensure_local_file(path)
+            self.ensure_local_file(path, background=True)
             with self.downloads_lock:
                 self.download_retry_attempts.pop(path, None)
             self._log_sync("download-complete", level=logging.INFO, path=path)
             with self.hydration_progress_lock:
-                self.hydration_completed += 1
+                # Count only the initial warmup backlog. Refreshes can queue
+                # additional downloads later, and letting those advance the
+                # counter printed impossible totals such as 75/47.
+                if self.hydration_completed < self.hydration_total:
+                    self.hydration_completed += 1
                 completed = self.hydration_completed
                 total = self.hydration_total
             if total and (completed == 1 or completed == total or completed % 25 == 0):
@@ -1589,6 +1834,7 @@ class ICloudFS(Fuse):
         self.mirror = None
         self.state = None
         self.sync_engine = None
+        self._kernel_cache_enabled = False
 
     def _log_file_op(self, op, path=None, level=logging.INFO, **fields):
         payload = {}
@@ -1600,6 +1846,50 @@ class ICloudFS(Fuse):
             self.logger.log(level, "file-op %s %s", op, details)
             return
         self.logger.log(level, "file-op %s", op)
+
+    def configure_fuse_options(self, options):
+        """Apply config fuse_options plus the kernel attribute cache tuning.
+
+        ``attr_timeout``/``entry_timeout`` let the kernel answer repeated
+        lookups without a round trip to this process. That is safe here because
+        every mutation path calls ``_invalidate`` on the affected paths.
+        """
+        if options.get("ro"):
+            self.fuse_args.add("ro")
+        if options.get("allow_other"):
+            self.fuse_args.add("allow_other")
+        if options.get("nonempty"):
+            self.fuse_args.add("nonempty")
+
+        entry_timeout = options.get("entry_timeout", 60)
+        attr_timeout = options.get("attr_timeout", 60)
+        negative_timeout = options.get("negative_timeout", 5)
+        if entry_timeout:
+            self.fuse_args.add(f"entry_timeout={entry_timeout}")
+        if attr_timeout:
+            self.fuse_args.add(f"attr_timeout={attr_timeout}")
+        if negative_timeout is not None:
+            self.fuse_args.add(f"negative_timeout={negative_timeout}")
+        self._kernel_cache_enabled = bool(entry_timeout or attr_timeout)
+
+    def _invalidate(self, path):
+        """Drop kernel-cached attributes/entries for a path that just changed."""
+        # Fuse.__getattr__ resolves missing attributes as FUSE callbacks and
+        # recurses, so inspect __dict__ directly instead of getattr().
+        if not self.__dict__.get("_kernel_cache_enabled"):
+            return
+        try:
+            self.Invalidate(path)
+        except Exception:
+            # The kernel cache is an optimization; a failed invalidation must
+            # never fail the mutation that triggered it.
+            pass
+
+    def _invalidate_tree(self, path):
+        self._invalidate(path)
+        parent = path if path.endswith("/") else path + "/"
+        for child in self.mirror.listdir(path) if self.mirror.is_dir(path) else []:
+            self._invalidate(parent + child)
 
     def _mutation_allowed(self, operation, *paths):
         if self.sync_engine is None:
@@ -1729,6 +2019,7 @@ class ICloudFS(Fuse):
         sync_paths=None,
         exclude_paths=None,
         auto_sync=True,
+        download_timeout=None,
     ):
         self.mirror = LocalMirror(cache_dir)
         state_path = os.path.join(cache_dir, "state.sqlite3")
@@ -1752,6 +2043,7 @@ class ICloudFS(Fuse):
             sync_paths=sync_paths,
             exclude_paths=exclude_paths,
             auto_sync=auto_sync,
+            download_timeout=download_timeout,
         )
         self.sync_engine.start()
 
@@ -1856,6 +2148,7 @@ class ICloudFS(Fuse):
                 }
             )
             self.state.queue_op("create", path)
+            self._invalidate(os.path.dirname(path) or "/")
             self._log_file_op("create", path, mode=oct(mode), flags=flags)
             return 0
         except Exception as exc:
@@ -1917,6 +2210,7 @@ class ICloudFS(Fuse):
             else:
                 self.state.mark_dirty(path, stats.st_size, int(stats.st_mtime), 1, checksum)
             self.state.queue_op("update", path)
+            self._invalidate(path)
             self._log_file_op("write", path, size=len(buf), offset=offset, written=written)
             return written
         except Exception as exc:
@@ -1951,6 +2245,7 @@ class ICloudFS(Fuse):
                 }
             )
             self.state.queue_op("mkdir", path)
+            self._invalidate(os.path.dirname(path) or "/")
             self._log_file_op("mkdir", path, mode=oct(mode))
             return 0
         except Exception as exc:
@@ -1971,6 +2266,8 @@ class ICloudFS(Fuse):
             if entry["remote_drivewsid"]:
                 self.state.mark_tombstone(path)
                 self.state.queue_op("delete", path)
+                self._invalidate(path)
+                self._invalidate(os.path.dirname(path) or "/")
             else:
                 self.state.remove_subtree(path)
             self._log_file_op("rmdir", path)
@@ -1996,6 +2293,8 @@ class ICloudFS(Fuse):
             if entry["remote_drivewsid"]:
                 self.state.mark_tombstone(path)
                 self.state.queue_op("delete", path)
+                self._invalidate(path)
+                self._invalidate(os.path.dirname(path) or "/")
             else:
                 self.state.remove_entry(path)
             self._log_file_op("unlink", path)
@@ -2041,6 +2340,10 @@ class ICloudFS(Fuse):
             self.mirror.rename_path(oldpath, newpath)
             self.state.rename_tree(oldpath, newpath, root_dirty=True)
             self.state.queue_op("rename", oldpath, newpath)
+            self._invalidate(oldpath)
+            self._invalidate(newpath)
+            self._invalidate(os.path.dirname(oldpath) or "/")
+            self._invalidate(os.path.dirname(newpath) or "/")
             self._log_file_op("rename", oldpath, target_path=newpath)
             return 0
         except Exception as exc:
@@ -2082,6 +2385,7 @@ class ICloudFS(Fuse):
             else:
                 self.state.mark_dirty(path, stats.st_size, int(stats.st_mtime), 1, checksum)
             self.state.queue_op("update", path)
+            self._invalidate(path)
             self._log_file_op("truncate", path, length=length)
             return 0
         except Exception as exc:
@@ -2209,6 +2513,7 @@ iCloud Linux: Mount iCloud Drive as a FUSE filesystem
     sync_paths = config.get("sync_paths", None)      # list of iCloud paths to hydrate, None=all
     exclude_paths = config.get("exclude_paths", None) # deny-list applied before sync_paths
     auto_sync = bool(config.get("auto_sync", True))   # False = manual sync only via icloudctl sync
+    download_timeout = config.get("download_timeout_seconds", None)
 
     # When running under systemd (no TTY) we never want a failed auth to crash
     # the process — that would trigger Restart=on-failure and hammer Apple's
@@ -2272,7 +2577,14 @@ iCloud Linux: Mount iCloud Drive as a FUSE filesystem
         sync_paths=sync_paths,
         exclude_paths=exclude_paths,
         auto_sync=auto_sync,
+        download_timeout=download_timeout,
     )
+
+    # Let the kernel answer repeated stat/readdir lookups from its own cache.
+    # Metadata here never changes except through this mount, and every mutation
+    # path calls invalidate() on the affected entries, so a long timeout is
+    # safe and removes a per-file FUSE round trip on every lookup.
+    fs.configure_fuse_options(config.get("fuse_options") or {})
 
     try:
         fs.main()

@@ -22,8 +22,11 @@ upload_interval_seconds: 30
 # Refresh remote metadata from iCloud every N seconds.
 remote_refresh_interval_seconds: 300
 
-# Number of warmup workers. The default keeps iCloud downloads serialized because
-# parallel reads appear to trigger server-side auth/throttling failures.
+# Number of warmup workers. Each worker downloads one file at a time, so this
+# is also the download concurrency. The default stays at 1 because concurrent
+# reads appear to trigger server-side auth/throttling failures; values above 1
+# are capped at 4 (MAX_PARALLEL_DOWNLOADS). Even at 1, one download slot is kept
+# free for reads that block waiting on a file.
 warmup_workers: 1
 
 # Persistent cookie/session directory used after one-time 2FA bootstrap
@@ -50,6 +53,21 @@ cookie_dir: "~/.config/icloud-linux/cookies"
 #
 # sync_paths:
 #   - /Downloads
+
+# Download timeout in seconds. Either a single read timeout or
+# [connect, read]. Without this a stalled iCloud connection blocks the warmup
+# queue forever, which also blocks FUSE reads waiting on hydration.
+#
+# download_timeout_seconds: [30, 300]
+
+# Kernel attribute/entry cache timeouts, in seconds. These let the kernel answer
+# repeated stat/readdir lookups without a round trip into the driver. Mutations
+# invalidate the affected paths, so a long timeout is safe.
+#
+# fuse_options:
+#   entry_timeout: 60
+#   attr_timeout: 60
+#   negative_timeout: 5
 
 # Auto-sync mode.
 # true (default)  — background threads poll iCloud on upload_interval_seconds

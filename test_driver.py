@@ -456,6 +456,26 @@ class SyncEngineStartupTests(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.root)
 
+    def _add_unhydrated_file(self, path, size):
+        self.mirror.ensure_dir(os.path.dirname(path) or "/")
+        self.state.upsert_entry(
+            {
+                "path": path,
+                "type": "file",
+                "parent_path": os.path.dirname(path) or "/",
+                "remote_drivewsid": f"drive-{path}",
+                "remote_docwsid": f"doc-{path}",
+                "remote_etag": "etag-1",
+                "remote_zone": "zone-1",
+                "size": size,
+                "mtime": 100,
+                "hydrated": False,
+                "dirty": False,
+                "tombstone": False,
+                "synced_path": path,
+            }
+        )
+
     def test_start_uses_persistent_cache_without_initial_scan(self):
         self.state.upsert_entry(
             {
@@ -608,10 +628,15 @@ class SyncEngineStartupTests(unittest.TestCase):
             "zone": "zone-1",
             "dateModified": "2026-04-06T00:00:00Z",
         }
-        obsidian.get_children.return_value = [note]
         root = Mock()
-        root.get_children.return_value = [obsidian]
+        root.data = {"drivewsid": "root-id"}
         self.engine.api.drive.root = root
+        self.engine._fetch_children_batch = Mock(
+            side_effect=lambda batch, timeout: {
+                "root-id": [obsidian],
+                "folder-1": [note],
+            }
+        )
 
         snapshot = self.engine._crawl_remote_snapshot()
 
@@ -620,6 +645,189 @@ class SyncEngineStartupTests(unittest.TestCase):
         self.assertEqual(snapshot["folder-1"]["path"], "/Obsidian")
         self.assertEqual(snapshot["folder-1"]["type"], "app_library")
         self.assertEqual(snapshot["file-1"]["path"], "/Obsidian/vault.md")
+
+    def test_crawl_keeps_cached_children_when_a_folder_fails(self):
+        self.state.upsert_entry(
+            {
+                "path": "/docs",
+                "type": "folder",
+                "parent_path": "/",
+                "remote_drivewsid": "folder-1",
+                "remote_etag": "e1",
+                "hydrated": True,
+                "dirty": False,
+                "tombstone": False,
+                "synced_path": "/docs",
+            }
+        )
+        self.state.upsert_entry(
+            {
+                "path": "/docs/cached.txt",
+                "type": "file",
+                "parent_path": "/docs",
+                "remote_drivewsid": "file-cached",
+                "remote_etag": "e2",
+                "size": 3,
+                "hydrated": True,
+                "dirty": False,
+                "tombstone": False,
+                "synced_path": "/docs/cached.txt",
+            }
+        )
+        root = Mock()
+        root.data = {"drivewsid": "root-id"}
+        self.engine.api.drive.root = root
+        self.engine._fetch_children_batch = Mock(return_value={})
+
+        snapshot = self.engine._crawl_remote_snapshot()
+
+        # The folder could not be listed, so its cached child must survive.
+        self.assertIn("file-cached", snapshot)
+
+    def test_crawl_removes_children_of_a_listed_parent(self):
+        self.state.upsert_entry(
+            {
+                "path": "/docs",
+                "type": "folder",
+                "parent_path": "/",
+                "remote_drivewsid": "folder-1",
+                "remote_etag": "e1",
+                "hydrated": True,
+                "dirty": False,
+                "tombstone": False,
+                "synced_path": "/docs",
+            }
+        )
+        self.state.upsert_entry(
+            {
+                "path": "/docs/deleted.txt",
+                "type": "file",
+                "parent_path": "/docs",
+                "remote_drivewsid": "file-deleted",
+                "remote_etag": "e2",
+                "size": 3,
+                "hydrated": True,
+                "dirty": False,
+                "tombstone": False,
+                "synced_path": "/docs/deleted.txt",
+            }
+        )
+        self.state.upsert_entry(
+            {
+                "path": "/docs/kept.txt",
+                "type": "file",
+                "parent_path": "/docs",
+                "remote_drivewsid": "file-kept",
+                "remote_etag": "e3",
+                "size": 3,
+                "hydrated": True,
+                "dirty": False,
+                "tombstone": False,
+                "synced_path": "/docs/kept.txt",
+            }
+        )
+        kept = Mock()
+        kept.name = "kept.txt"
+        kept.data = {
+            "type": "FILE",
+            "drivewsid": "file-kept",
+            "docwsid": "doc-kept",
+            "etag": "e3",
+            "zone": "zone-1",
+            "size": 3,
+            "dateModified": "2026-04-06T00:00:00Z",
+        }
+        root = Mock()
+        root.data = {"drivewsid": "root-id"}
+        docs = Mock()
+        docs.name = "docs"
+        docs.data = {
+            "type": "FOLDER",
+            "drivewsid": "folder-1",
+            "docwsid": "doc-folder",
+            "etag": "e1",
+            "zone": "zone-1",
+        }
+        self.engine.api.drive.root = root
+        self.engine._fetch_children_batch = Mock(
+            side_effect=[
+                {"root-id": [docs]},
+                {"folder-1": [kept]},
+            ]
+        )
+
+        snapshot = self.engine._crawl_remote_snapshot()
+
+        self.assertIn("file-kept", snapshot)
+        self.assertNotIn("file-deleted", snapshot)
+
+    def test_crawl_batches_folders_into_single_requests(self):
+        root = Mock()
+        root.data = {"drivewsid": "root-id"}
+        folders = []
+        for index in range(5):
+            folder = Mock()
+            folder.name = f"dir{index}"
+            folder.data = {
+                "type": "FOLDER",
+                "drivewsid": f"folder-{index}",
+                "docwsid": f"doc-{index}",
+                "etag": f"e{index}",
+                "zone": "zone-1",
+            }
+            folders.append(folder)
+        self.engine.api.drive.root = root
+        self.engine.CRAWL_BATCH_SIZE = 20
+
+        calls = []
+
+        def fake_batch(batch, timeout):
+            calls.append([node.data["drivewsid"] for node, _path in batch])
+            if batch[0][0] is root:
+                return {"root-id": folders}
+            return {node.data["drivewsid"]: [] for node, _path in batch}
+
+        self.engine._fetch_children_batch = fake_batch
+
+        self.engine._crawl_remote_snapshot()
+
+        # Root must be listed first to discover its children, then all five
+        # children share one batch request instead of one request per folder.
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0], ["root-id"])
+        self.assertEqual(len(calls[1]), 5)
+
+    def test_crawl_limit_splits_large_levels_into_batches(self):
+        root = Mock()
+        root.data = {"drivewsid": "root-id"}
+        folders = []
+        for index in range(5):
+            folder = Mock()
+            folder.name = f"dir{index}"
+            folder.data = {
+                "type": "FOLDER",
+                "drivewsid": f"folder-{index}",
+                "docwsid": f"doc-{index}",
+                "etag": f"e{index}",
+                "zone": "zone-1",
+            }
+            folders.append(folder)
+        self.engine.api.drive.root = root
+        self.engine.CRAWL_BATCH_SIZE = 2
+        calls = []
+
+        def fake_batch(batch, timeout):
+            calls.append(len(batch))
+            if batch[0][0] is root:
+                return {"root-id": folders}
+            return {node.data["drivewsid"]: [] for node, _path in batch}
+
+        self.engine._fetch_children_batch = fake_batch
+
+        self.engine._crawl_remote_snapshot()
+
+        self.assertTrue(all(size <= 2 for size in calls))
+        self.assertGreater(len(calls), 1)
 
     def test_materialize_remote_entry_treats_app_library_as_directory(self):
         self.engine._materialize_remote_entry(
@@ -670,6 +878,138 @@ class SyncEngineStartupTests(unittest.TestCase):
         self.assertEqual(self.mirror.read("/docs/a.txt", 100, 0), b"chunked download")
         response.close.assert_called_once()
 
+    def test_ensure_local_file_falls_back_to_iter_content_for_json(self):
+        # pyicloud decodes application/json bodies before we see them, leaving
+        # response.raw empty. Without the fallback those downloads are written
+        # as 0-byte files and re-downloaded forever.
+        self._add_unhydrated_file("/docs/app.json", size=10)
+        response = Mock()
+        response.raw = io.BytesIO(b"")
+        response.iter_content.return_value = iter([b'{"a":', b'"b"]}'])
+        response.close = Mock()
+        node = Mock()
+        node.open.return_value = response
+        self.engine._node_from_entry = Mock(return_value=node)
+
+        self.engine.ensure_local_file("/docs/app.json")
+
+        self.assertEqual(self.mirror.read("/docs/app.json", 100, 0), b'{"a":"b"]}')
+        entry = self.state.get_entry("/docs/app.json")
+        self.assertEqual(entry["hydrated"], 1)
+        self.assertEqual(entry["size"], 10)
+
+    def test_ensure_local_file_requests_a_download_timeout(self):
+        self._add_unhydrated_file("/docs/app.json", size=2)
+        response = Mock()
+        response.raw = io.BytesIO(b"{}")
+        response.close = Mock()
+        node = Mock()
+        node.open.return_value = response
+        self.engine._node_from_entry = Mock(return_value=node)
+
+        self.engine.ensure_local_file("/docs/app.json")
+
+        _, kwargs = node.open.call_args
+        self.assertIn("timeout", kwargs)
+        self.assertEqual(kwargs["timeout"], self.engine.download_timeout)
+
+    def test_empty_download_is_an_error_instead_of_a_zero_byte_file(self):
+        self._add_unhydrated_file("/docs/app.json", size=42)
+        response = Mock()
+        response.raw = io.BytesIO(b"")
+        response.iter_content.return_value = iter(())
+        response.close = Mock()
+        node = Mock()
+        node.open.return_value = response
+        self.engine._node_from_entry = Mock(return_value=node)
+
+        with self.assertRaises(IOError):
+            self.engine.ensure_local_file("/docs/app.json")
+
+        self.assertEqual(self.state.get_entry("/docs/app.json")["hydrated"], 0)
+
+    def test_size_drift_on_same_etag_does_not_trigger_redownload(self):
+        self._add_unhydrated_file("/GarageBand/song.band", size=10)
+        self.engine._node_from_entry = Mock()
+        entry = self.state.get_entry("/GarageBand/song.band")
+        self.mirror.ensure_dir("/GarageBand")
+        self.mirror.write("/GarageBand/song.band", b"abcdefghij", 0)
+        self.state.mark_hydrated("/GarageBand/song.band", "checksum", 10, 100)
+        self.engine._schedule_download = Mock()
+
+        self.engine._refresh_clean_entry(
+            self.state.get_entry("/GarageBand/song.band"),
+            {
+                "path": "/GarageBand/song.band",
+                "type": "file",
+                "parent_path": "/GarageBand",
+                "remote_drivewsid": entry["remote_drivewsid"],
+                "remote_docwsid": entry["remote_docwsid"],
+                "remote_etag": entry["remote_etag"],
+                "remote_zone": entry["remote_zone"],
+                "remote_shareid": None,
+                "size": 999,
+                "mtime": 100,
+            },
+        )
+
+        self.engine._schedule_download.assert_not_called()
+        refreshed = self.state.get_entry("/GarageBand/song.band")
+        self.assertEqual(refreshed["hydrated"], 1)
+        self.assertEqual(self.mirror.read("/GarageBand/song.band", 100, 0), b"abcdefghij")
+
+    def test_empty_file_marked_hydrated_is_repaired_once(self):
+        # Regression: the JSON streaming bug wrote 0-byte files and recorded
+        # hydration success, so the empty file was never fetched again.
+        self._add_unhydrated_file("/docs/app.json", size=2)
+        self.mirror.write("/docs/app.json", b"", 0)
+        self.state.mark_hydrated("/docs/app.json", "checksum", 0, 100)
+        self.engine._schedule_download = Mock()
+
+        self.engine._refresh_clean_entry(
+            self.state.get_entry("/docs/app.json"),
+            {
+                "path": "/docs/app.json",
+                "type": "file",
+                "parent_path": "/docs",
+                "remote_drivewsid": "drive-/docs/app.json",
+                "remote_docwsid": "doc-/docs/app.json",
+                "remote_etag": "etag-1",
+                "remote_zone": "zone-1",
+                "remote_shareid": None,
+                "size": 2,
+                "mtime": 100,
+            },
+        )
+
+        updated = self.state.get_entry("/docs/app.json")
+        self.assertEqual(updated["hydrated"], 0)
+        self.engine._schedule_download.assert_called_once_with("/docs/app.json")
+
+    def test_present_non_empty_file_is_not_repaired(self):
+        self._add_unhydrated_file("/docs/app.json", size=2)
+        self.mirror.write("/docs/app.json", b"{}", 0)
+        self.state.mark_hydrated("/docs/app.json", "checksum", 2, 100)
+        self.engine._schedule_download = Mock()
+
+        self.engine._refresh_clean_entry(
+            self.state.get_entry("/docs/app.json"),
+            {
+                "path": "/docs/app.json",
+                "type": "file",
+                "parent_path": "/docs",
+                "remote_drivewsid": "drive-/docs/app.json",
+                "remote_docwsid": "doc-/docs/app.json",
+                "remote_etag": "etag-1",
+                "remote_zone": "zone-1",
+                "remote_shareid": None,
+                "size": 2,
+                "mtime": 100,
+            },
+        )
+
+        self.engine._schedule_download.assert_not_called()
+
     def test_sync_file_uploads_stream_without_buffering_entire_file(self):
         self.mirror.create_file("/docs/a.txt")
         self.mirror.write("/docs/a.txt", b"hello world", 0)
@@ -715,6 +1055,55 @@ class SyncEngineStartupTests(unittest.TestCase):
         self.assertEqual(upload_state["class_name"], "NamedFileStream")
         self.assertEqual(upload_state["name"], "a.txt")
         self.assertEqual(upload_state["prefix"], b"hello")
+
+
+class KernelCacheOptionTests(unittest.TestCase):
+    def setUp(self):
+        self.fs = ICloudFS.__new__(ICloudFS)
+        self.fs.logger = Mock()
+        self.fs.fuse_args = Mock()
+
+    def test_defaults_add_kernel_cache_timeouts(self):
+        self.fs.configure_fuse_options({})
+
+        added = [call.args[0] for call in self.fs.fuse_args.add.call_args_list]
+        self.assertIn("entry_timeout=60", added)
+        self.assertIn("attr_timeout=60", added)
+        self.assertIn("negative_timeout=5", added)
+        self.assertTrue(self.fs._kernel_cache_enabled)
+
+    def test_configured_timeouts_are_used(self):
+        self.fs.configure_fuse_options(
+            {"entry_timeout": 120, "attr_timeout": 30, "negative_timeout": 0}
+        )
+
+        added = [call.args[0] for call in self.fs.fuse_args.add.call_args_list]
+        self.assertIn("entry_timeout=120", added)
+        self.assertIn("attr_timeout=30", added)
+        self.assertIn("negative_timeout=0", added)
+
+    def test_mount_options_are_passed_through(self):
+        self.fs.configure_fuse_options({"ro": True, "allow_other": True, "nonempty": True})
+
+        added = [call.args[0] for call in self.fs.fuse_args.add.call_args_list]
+        self.assertIn("ro", added)
+        self.assertIn("allow_other", added)
+        self.assertIn("nonempty", added)
+
+    def test_invalidation_is_a_noop_before_options_are_configured(self):
+        self.fs.Invalidate = Mock()
+
+        self.fs._invalidate("/docs/a.txt")
+
+        self.fs.Invalidate.assert_not_called()
+
+    def test_invalidation_never_raises_on_failure(self):
+        self.fs.configure_fuse_options({})
+        self.fs.Invalidate = Mock(side_effect=OSError("gone"))
+
+        self.fs._invalidate("/docs/a.txt")
+
+        self.fs.Invalidate.assert_called_once_with("/docs/a.txt")
 
 
 class ICloudFSPathPolicyTests(unittest.TestCase):

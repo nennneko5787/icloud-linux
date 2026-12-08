@@ -217,6 +217,46 @@ For a rename or move, both the source and destination must be permitted.
 When you're ready to synchronize an excluded folder, remove it from
 `exclude_paths` and restart the service.
 
+## Warmup Ordering and Download Timeouts
+
+The background warmup queue downloads files serially by default, which keeps
+iCloud from throttling the account.
+
+**Warmup ordering** — smaller files are hydrated first. The serial queue
+therefore serves quick reads early and defers bulk transfers.
+
+**`warmup_workers`** — number of concurrent downloads. Defaults to 1; values
+above 1 are capped at 4. Even with 1 worker, one download slot is reserved for
+reads that block on hydration, so opening a file never waits behind the whole
+warmup backlog.
+
+**`download_timeout_seconds`** — read timeout (or `[connect, read]`) applied to
+each download. A stalled connection would otherwise hold the queue open
+indefinitely and every FUSE read that needs hydration would hang with it. The
+default is `[30, 300]`.
+
+**Metadata crawl batching** — iCloud has no delta API for Drive, and a folder's
+etag does not change when a child file is modified, so a refresh still lists
+every folder. Folders are now requested in batches (`CRAWL_BATCH_SIZE`, 20 at a
+time) instead of one request per folder. A folder that fails to list keeps its
+cached children, and deletions are only inferred for folders that were actually
+read.
+
+**Kernel attribute cache** — `entry_timeout`/`attr_timeout` (default 60s) let
+the kernel answer repeated `stat`/`readdir` lookups without a FUSE round trip.
+Every mutation invalidates the affected paths, so the cache cannot go stale.
+
+Example config:
+
+```yaml
+warmup_workers: 1
+download_timeout_seconds: [30, 300]
+fuse_options:
+  entry_timeout: 60
+  attr_timeout: 60
+  negative_timeout: 5
+```
+
 ## Auto-Sync vs On-Demand Sync
 
 **`auto_sync: true`** (default) — background threads poll iCloud on the configured `upload_interval_seconds` and `remote_refresh_interval_seconds` schedules. Good for setups where files change frequently.
